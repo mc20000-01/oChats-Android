@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Android 9+ blocks plaintext by default. This re-allows it so ws:// (not wss://)
+         works against a local/LAN OriginChats instance. Tighten or remove for production. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
