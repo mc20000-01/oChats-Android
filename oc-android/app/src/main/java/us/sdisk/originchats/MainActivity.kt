@@ -25,7 +25,10 @@ class MainViewModel : ViewModel() {
     var username by mutableStateOf<String?>(null)
     var channels by mutableStateOf<List<String>>(emptyList())
     var currentChannel by mutableStateOf("general")
-    var messages by mutableStateOf<List<OcMessage>>(emptyList())
+    var messagesByChannel = mutableStateMapOf<String, List<OcMessage>>()
+        private set
+    val currentMessages: List<OcMessage>
+        get() = messagesByChannel[currentChannel].orEmpty()
     var draft by mutableStateOf("")
     var client: OcClient? = null
 
@@ -96,7 +99,7 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         viewModel.username = null
         viewModel.validatorKey = null
         viewModel.channels = emptyList()
-        viewModel.messages = emptyList()
+        viewModel.messagesByChannel.clear()
         if (viewModel.pendingAuthToken != null) {
             viewModel.statusText = "token received, waiting for connection..."
         }
@@ -163,17 +166,61 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         runOnUiThread {
             viewModel.channels = channels
             if (channels.isNotEmpty() && viewModel.currentChannel !in channels) {
-                viewModel.currentChannel = channels.first()
+                openChannel(channels.first())
+            } else if (channels.isNotEmpty()) {
+                openChannel(viewModel.currentChannel)
+            }
+        }
+    }
+
+    override fun onMessages(channel: String, messages: List<OcMessage>) {
+        runOnUiThread {
+            viewModel.messagesByChannel[channel] = mergeMessages(
+                messages,
+                viewModel.messagesByChannel[channel].orEmpty()
+            )
+            if (channel == viewModel.currentChannel) {
+                viewModel.client?.ackRead(channel)
             }
         }
     }
 
     override fun onMessageNew(channel: String, msg: OcMessage) {
         runOnUiThread {
+            viewModel.messagesByChannel[channel] = mergeMessages(
+                viewModel.messagesByChannel[channel].orEmpty(),
+                listOf(msg)
+            )
             if (channel == viewModel.currentChannel) {
-                viewModel.messages = viewModel.messages + msg
+                viewModel.client?.ackRead(channel)
             }
         }
+    }
+
+    private fun openChannel(channel: String) {
+        viewModel.currentChannel = channel
+        viewModel.client?.getMessages(channel)
+        viewModel.client?.ackRead(channel)
+        viewModel.client?.getUnreads()
+    }
+
+    private fun mergeMessages(first: List<OcMessage>, second: List<OcMessage>): List<OcMessage> {
+        val merged = mutableListOf<OcMessage>()
+        fun add(message: OcMessage) {
+            if (message.id.isBlank()) {
+                merged += message
+                return
+            }
+            val existingIndex = merged.indexOfFirst { it.id == message.id }
+            if (existingIndex >= 0) {
+                merged[existingIndex] = message
+            } else {
+                merged += message
+            }
+        }
+        first.forEach(::add)
+        second.forEach(::add)
+        return merged
     }
 
     override fun onRateLimited(error: OcError.RateLimitError) {
@@ -263,16 +310,14 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
                 Row(Modifier.fillMaxWidth()) {
                     viewModel.channels.forEach { ch ->
                         TextButton(onClick = {
-                            viewModel.currentChannel = ch
-                            viewModel.messages = emptyList()
-                            viewModel.client?.getUnreads()
+                            openChannel(ch)
                         }) { Text(if (ch == viewModel.currentChannel) "[$ch]" else ch) }
                     }
                 }
 
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.weight(1f)) {
-                    items(viewModel.messages) { m ->
+                    items(viewModel.currentMessages) { m ->
                         Text("${m.user}: ${m.content}", modifier = Modifier.padding(vertical = 2.dp))
                     }
                 }
@@ -313,6 +358,7 @@ private object NoOpCallbacks : OcClient.Callbacks {
     override fun onAuthError(error: OcError.AuthError) = Unit
     override fun onReady(username: String) = Unit
     override fun onChannels(channels: List<String>) = Unit
+    override fun onMessages(channel: String, messages: List<OcMessage>) = Unit
     override fun onMessageNew(channel: String, msg: OcMessage) = Unit
     override fun onRateLimited(error: OcError.RateLimitError) = Unit
     override fun onError(error: OcError) = Unit

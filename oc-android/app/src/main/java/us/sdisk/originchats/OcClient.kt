@@ -76,6 +76,7 @@ class OcClient(
         fun onAuthError(error: OcError.AuthError)
         fun onReady(username: String)
         fun onChannels(channels: List<String>)
+        fun onMessages(channel: String, messages: List<OcMessage>)
         fun onMessageNew(channel: String, msg: OcMessage)
         fun onRateLimited(error: OcError.RateLimitError)
         fun onError(error: OcError)
@@ -179,6 +180,10 @@ class OcClient(
     }
 
     fun getChannels() = send(JSONObject().put("cmd", "channels_get"))
+
+    fun getMessages(channel: String) = send(
+        JSONObject().put("cmd", "messages_get").put("channel", channel)
+    )
 
     fun getUnreads() = send(JSONObject().put("cmd", "unreads_get"))
 
@@ -287,6 +292,13 @@ class OcClient(
         }
     }
 
+    private fun JSONObject.toOcMessage(fallbackChannel: String): OcMessage = OcMessage(
+        id = optString("id", ""),
+        channel = optString("channel", fallbackChannel),
+        user = optString("user", "?"),
+        content = optString("content", "")
+    )
+
     private fun handle(data: JSONObject) {
         when (data.optString("cmd")) {
             "handshake" -> {
@@ -310,18 +322,22 @@ class OcClient(
                 val names = (0 until arr.length()).map { arr.getString(it) }
                 listener.onChannels(names)
             }
+            "messages_get" -> {
+                val valObj = data.optJSONObject("val")
+                val channel = data.optString("channel", valObj?.optString("channel", "") ?: "")
+                val arr = data.optJSONArray("messages")
+                    ?: data.optJSONArray("val")
+                    ?: valObj?.optJSONArray("messages")
+                    ?: JSONArray()
+                val messages = (0 until arr.length()).mapNotNull { index ->
+                    arr.optJSONObject(index)?.toOcMessage(channel)
+                }
+                listener.onMessages(channel, messages)
+            }
             "message_new" -> {
                 if (data.optBoolean("global", true)) {
-                    val m = data.getJSONObject("message")
-                    listener.onMessageNew(
-                        data.optString("channel", ""),
-                        OcMessage(
-                            id = m.optString("id", ""),
-                            channel = data.optString("channel", ""),
-                            user = m.optString("user", "?"),
-                            content = m.optString("content", "")
-                        )
-                    )
+                    val channel = data.optString("channel", "")
+                    listener.onMessageNew(channel, data.getJSONObject("message").toOcMessage(channel))
                 }
             }
             "rate_limit" -> listener.onRateLimited(
