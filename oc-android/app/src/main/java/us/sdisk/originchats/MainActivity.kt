@@ -263,7 +263,7 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         is OcError.ProtocolError -> listOfNotNull(rawDetails, frame?.let { "frame=$it" }).joinToString("; ")
         is OcError.RateLimitError -> listOfNotNull("retryAfterMillis=$retryAfterMillis", rawDetails).joinToString("; ")
         is OcError.ServerError -> rawDetails
-    }.takeUnless { it.isBlank() }
+    }?.takeUnless { it.isBlank() }
 
     override fun onConnectionClosed() {
         runOnUiThread {

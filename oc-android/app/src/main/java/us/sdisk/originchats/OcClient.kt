@@ -1,5 +1,6 @@
 package us.sdisk.originchats
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -153,7 +154,7 @@ class OcClient(
         }
         Thread {
             try {
-                val url = okhttp3.HttpUrl.parse("$roturBase/generate_validator")
+                val url = "$roturBase/generate_validator".toHttpUrlOrNull()
                     ?.newBuilder()
                     ?.addQueryParameter("auth", token)
                     ?.addQueryParameter("key", key)

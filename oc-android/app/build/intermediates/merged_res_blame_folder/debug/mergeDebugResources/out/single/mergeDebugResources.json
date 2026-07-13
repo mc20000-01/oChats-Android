@@ -1,0 +1,18 @@
+[
+    {
+        "merged": "us.sdisk.originchats.app-debug-44:/drawable_ic_launcher_background.xml.flat",
+        "source": "us.sdisk.originchats.app-main-46:/drawable/ic_launcher_background.xml"
+    },
+    {
+        "merged": "us.sdisk.originchats.app-debug-44:/mipmap-anydpi-v26_ic_launcher.xml.flat",
+        "source": "us.sdisk.originchats.app-main-46:/mipmap-anydpi-v26/ic_launcher.xml"
+    },
+    {
+        "merged": "us.sdisk.originchats.app-debug-44:/drawable_ic_launcher_foreground.xml.flat",
+        "source": "us.sdisk.originchats.app-main-46:/drawable/ic_launcher_foreground.xml"
+    },
+    {
+        "merged": "us.sdisk.originchats.app-debug-44:/xml_network_security_config.xml.flat",
+        "source": "us.sdisk.originchats.app-main-46:/xml/network_security_config.xml"
+    }
+]
