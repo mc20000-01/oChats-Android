@@ -143,10 +143,10 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         }
     }
 
-    override fun onAuthError(reason: String) {
+    override fun onAuthError(error: OcError.AuthError) {
         runOnUiThread {
             viewModel.pendingAuthToken = null
-            viewModel.statusText = "auth error: $reason"
+            showError(error)
         }
     }
 
@@ -176,13 +176,47 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         }
     }
 
-    override fun onRateLimited(millis: Long) {
-        runOnUiThread { viewModel.statusText = "rate limited, wait ${millis}ms" }
+    override fun onRateLimited(error: OcError.RateLimitError) {
+        runOnUiThread { showError(error) }
     }
 
-    override fun onError(reason: String) {
-        runOnUiThread { viewModel.statusText = "error: $reason" }
+    override fun onError(error: OcError) {
+        runOnUiThread { showError(error) }
     }
+
+    private fun showError(error: OcError) {
+        val (message, action) = error.toUserMessageAndAction()
+        val debugDetails = if (BuildConfig.DEBUG) error.debugSummary() else null
+        viewModel.statusText = buildString {
+            append(message)
+            append(" — ")
+            append(action)
+            if (!debugDetails.isNullOrBlank()) {
+                append("\nDebug: ")
+                append(debugDetails)
+            }
+        }
+    }
+
+    private fun OcError.toUserMessageAndAction(): Pair<String, String> = when (this) {
+        is OcError.ConnectionError -> when (phase) {
+            OcFailurePhase.BEFORE_HANDSHAKE -> "Could not reach the chat server" to "Check server URL"
+            OcFailurePhase.DURING_AUTH -> "Connection dropped while signing in" to "Try login again"
+            OcFailurePhase.AFTER_READY -> "Connection lost" to "Reconnect"
+        }
+        is OcError.AuthError -> "Login was not accepted" to "Try login again"
+        is OcError.ProtocolError -> "The server sent an unreadable response" to "Check server URL"
+        is OcError.RateLimitError -> "You are sending too quickly" to "Wait before sending"
+        is OcError.ServerError -> "The chat server reported a problem" to "Try again"
+    }
+
+    private fun OcError.debugSummary(): String? = when (this) {
+        is OcError.ConnectionError -> listOfNotNull("phase=$phase", rawDetails).joinToString("; ")
+        is OcError.AuthError -> rawDetails
+        is OcError.ProtocolError -> listOfNotNull(rawDetails, frame?.let { "frame=$it" }).joinToString("; ")
+        is OcError.RateLimitError -> listOfNotNull("retryAfterMillis=$retryAfterMillis", rawDetails).joinToString("; ")
+        is OcError.ServerError -> rawDetails
+    }.takeUnless { it.isBlank() }
 
     override fun onConnectionClosed() {
         runOnUiThread {
@@ -276,11 +310,11 @@ private object NoOpCallbacks : OcClient.Callbacks {
     override fun onHandshake(serverName: String, validatorKey: String) = Unit
     override fun onValidatorExchangeSuccess() = Unit
     override fun onAuthSuccess() = Unit
-    override fun onAuthError(reason: String) = Unit
+    override fun onAuthError(error: OcError.AuthError) = Unit
     override fun onReady(username: String) = Unit
     override fun onChannels(channels: List<String>) = Unit
     override fun onMessageNew(channel: String, msg: OcMessage) = Unit
-    override fun onRateLimited(millis: Long) = Unit
-    override fun onError(reason: String) = Unit
+    override fun onRateLimited(error: OcError.RateLimitError) = Unit
+    override fun onError(error: OcError) = Unit
     override fun onConnectionClosed() = Unit
 }
