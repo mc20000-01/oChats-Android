@@ -42,6 +42,7 @@ class OcClient(
     interface Callbacks {
         fun onConnectionStateChanged(state: OcConnectionState)
         fun onHandshake(serverName: String, validatorKey: String)
+        fun onValidatorExchangeSuccess()
         fun onAuthSuccess()
         fun onAuthError(reason: String)
         fun onReady(username: String)
@@ -134,6 +135,7 @@ class OcClient(
                     val body = resp.body?.string() ?: "{}"
                     val validator = JSONObject(body).optString("validator", null)
                     if (validator != null) {
+                        listener.onValidatorExchangeSuccess()
                         send(JSONObject().put("cmd", "auth").put("validator", validator))
                     } else {
                         synchronized(lock) { state = OcConnectionState.Connected }
