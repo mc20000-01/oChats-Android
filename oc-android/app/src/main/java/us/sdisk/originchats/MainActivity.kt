@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -12,6 +13,26 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+
+class MainViewModel : ViewModel() {
+    var statusText by mutableStateOf("not connected")
+    var serverUrl by mutableStateOf("wss://sdisk.us:5613")
+    var connectionState by mutableStateOf<OcConnectionState>(OcConnectionState.Disconnected)
+    var validatorKey by mutableStateOf<String?>(null)
+    var loggedIn by mutableStateOf(false)
+    var username by mutableStateOf<String?>(null)
+    var channels by mutableStateOf<List<String>>(emptyList())
+    var currentChannel by mutableStateOf("general")
+    var messages by mutableStateOf<List<OcMessage>>(emptyList())
+    var draft by mutableStateOf("")
+    var client: OcClient? = null
+
+    override fun onCleared() {
+        client?.disconnect()
+        client = null
+    }
+}
 
 /**
  * Single-screen base client. Swap this out for a real nav graph / multiple
@@ -19,21 +40,11 @@ import androidx.compose.ui.unit.dp
  */
 class MainActivity : ComponentActivity(), OcClient.Callbacks {
 
-    private var client: OcClient? = null
-
-    // UI state
-    private val statusText = mutableStateOf("not connected")
-    private val serverUrl = mutableStateOf("wss://sdisk.us:5613")
-    private val validatorKeyState = mutableStateOf<String?>(null)
-    private val loggedIn = mutableStateOf(false)
-    private val username = mutableStateOf<String?>(null)
-    private val channels = mutableStateOf<List<String>>(emptyList())
-    private val currentChannel = mutableStateOf("general")
-    private val messages = mutableStateOf<List<OcMessage>>(emptyList())
-    private val draft = mutableStateOf("")
+    private val viewModel: MainViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel.client?.setCallbacks(this)
         handleIntent(intent)
 
         setContent {
@@ -53,73 +64,99 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
     private fun handleIntent(intent: Intent?) {
         val token = AuthHelper.extractToken(intent?.data as Uri?)
         if (token != null) {
-            statusText.value = "got token, exchanging for validator..."
-            client?.authenticateWithToken(token)
+            viewModel.statusText = "got token, exchanging for validator..."
+            viewModel.client?.authenticateWithToken(token)
         }
     }
 
     private fun connect() {
-        statusText.value = "connecting..."
-        val c = OcClient(serverUrl.value, listener = this)
-        client = c
+        val existingClient = viewModel.client
+        if (existingClient != null && existingClient.connectionState != OcConnectionState.Disconnected) {
+            existingClient.setCallbacks(this)
+            viewModel.statusText = "using existing connection..."
+            return
+        }
+        existingClient?.disconnect()
+        viewModel.statusText = "connecting..."
+        viewModel.loggedIn = false
+        viewModel.username = null
+        viewModel.validatorKey = null
+        viewModel.channels = emptyList()
+        viewModel.messages = emptyList()
+        val c = OcClient(viewModel.serverUrl, listener = this)
+        viewModel.client = c
         c.connect()
+    }
+
+    private fun disconnect() {
+        viewModel.client?.disconnect()
+        viewModel.client = null
     }
 
     // ---- OcClient.Callbacks — these can fire on a background thread, hop to UI ----
 
+    override fun onConnectionStateChanged(state: OcConnectionState) {
+        runOnUiThread {
+            viewModel.connectionState = state
+            if (state == OcConnectionState.Disconnected) {
+                viewModel.loggedIn = false
+            }
+        }
+    }
+
     override fun onHandshake(serverName: String, validatorKey: String) {
         runOnUiThread {
-            statusText.value = "connected to $serverName"
-            validatorKeyState.value = validatorKey
+            viewModel.statusText = "connected to $serverName"
+            viewModel.validatorKey = validatorKey
         }
     }
 
     override fun onAuthSuccess() {
-        runOnUiThread { statusText.value = "auth ok, waiting for ready..." }
+        runOnUiThread { viewModel.statusText = "auth ok, waiting for ready..." }
     }
 
     override fun onAuthError(reason: String) {
-        runOnUiThread { statusText.value = "auth error: $reason" }
+        runOnUiThread { viewModel.statusText = "auth error: $reason" }
     }
 
     override fun onReady(username: String) {
         runOnUiThread {
-            this.username.value = username
-            loggedIn.value = true
-            statusText.value = "logged in as $username"
-            client?.getChannels()
+            viewModel.username = username
+            viewModel.loggedIn = true
+            viewModel.statusText = "logged in as $username"
+            viewModel.client?.getChannels()
         }
     }
 
     override fun onChannels(channels: List<String>) {
         runOnUiThread {
-            this.channels.value = channels
-            if (channels.isNotEmpty() && currentChannel.value !in channels) {
-                currentChannel.value = channels.first()
+            viewModel.channels = channels
+            if (channels.isNotEmpty() && viewModel.currentChannel !in channels) {
+                viewModel.currentChannel = channels.first()
             }
         }
     }
 
     override fun onMessageNew(channel: String, msg: OcMessage) {
         runOnUiThread {
-            if (channel == currentChannel.value) {
-                messages.value = messages.value + msg
+            if (channel == viewModel.currentChannel) {
+                viewModel.messages = viewModel.messages + msg
             }
         }
     }
 
     override fun onRateLimited(millis: Long) {
-        runOnUiThread { statusText.value = "rate limited, wait ${millis}ms" }
+        runOnUiThread { viewModel.statusText = "rate limited, wait ${millis}ms" }
     }
 
     override fun onError(reason: String) {
-        runOnUiThread { statusText.value = "error: $reason" }
+        runOnUiThread { viewModel.statusText = "error: $reason" }
     }
 
     override fun onConnectionClosed() {
         runOnUiThread {
-            statusText.value = "disconnected"
-            loggedIn.value = false
+            viewModel.statusText = "disconnected"
+            viewModel.loggedIn = false
         }
     }
 
@@ -127,61 +164,70 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
 
     @Composable
     private fun AppScreen() {
+        val isDisconnected = viewModel.connectionState == OcConnectionState.Disconnected
+        val canLogin = viewModel.connectionState == OcConnectionState.Connected && viewModel.validatorKey != null
+        val canSend = viewModel.connectionState == OcConnectionState.Ready && viewModel.draft.isNotBlank()
+
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             Text("OriginChats", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(8.dp))
-            Text(statusText.value, style = MaterialTheme.typography.bodySmall)
+            Text(viewModel.statusText, style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(12.dp))
 
-            if (!loggedIn.value) {
+            if (!viewModel.loggedIn) {
                 OutlinedTextField(
-                    value = serverUrl.value,
-                    onValueChange = { serverUrl.value = it },
+                    value = viewModel.serverUrl,
+                    onValueChange = { viewModel.serverUrl = it },
+                    enabled = isDisconnected,
                     label = { Text("Server URL (wss://host:5613)") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
                 Row {
-                    Button(onClick = { connect() }) { Text("Connect") }
+                    Button(onClick = { connect() }, enabled = isDisconnected) { Text("Connect") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { disconnect() }, enabled = !isDisconnected) { Text("Disconnect") }
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = { AuthHelper.launchLogin(this@MainActivity) },
-                        enabled = validatorKeyState.value != null
+                        enabled = canLogin
                     ) { Text("Login with Rotur") }
                 }
             } else {
                 // channel picker
                 Row(Modifier.fillMaxWidth()) {
-                    channels.value.forEach { ch ->
+                    viewModel.channels.forEach { ch ->
                         TextButton(onClick = {
-                            currentChannel.value = ch
-                            messages.value = emptyList()
-                            client?.getUnreads()
-                        }) { Text(if (ch == currentChannel.value) "[$ch]" else ch) }
+                            viewModel.currentChannel = ch
+                            viewModel.messages = emptyList()
+                            viewModel.client?.getUnreads()
+                        }) { Text(if (ch == viewModel.currentChannel) "[$ch]" else ch) }
                     }
                 }
 
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(Modifier.weight(1f)) {
-                    items(messages.value) { m ->
+                    items(viewModel.messages) { m ->
                         Text("${m.user}: ${m.content}", modifier = Modifier.padding(vertical = 2.dp))
                     }
                 }
 
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
                     OutlinedTextField(
-                        value = draft.value,
-                        onValueChange = { draft.value = it },
+                        value = viewModel.draft,
+                        onValueChange = { viewModel.draft = it },
                         modifier = Modifier.weight(1f),
-                        label = { Text("Message #${currentChannel.value}") }
+                        enabled = viewModel.connectionState == OcConnectionState.Ready,
+                        label = { Text("Message #${viewModel.currentChannel}") }
                     )
                     Spacer(Modifier.width(8.dp))
-                    Button(onClick = {
-                        if (draft.value.isNotBlank()) {
-                            client?.sendMessage(currentChannel.value, draft.value)
-                            draft.value = ""
-                        }
-                    }) { Text("Send") }
+                    Button(
+                        onClick = {
+                            viewModel.client?.sendMessage(viewModel.currentChannel, viewModel.draft)
+                            viewModel.draft = ""
+                        },
+                        enabled = canSend
+                    ) { Text("Send") }
                 }
             }
         }
@@ -189,6 +235,20 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
 
     override fun onDestroy() {
         super.onDestroy()
-        client?.disconnect()
+        viewModel.client?.setCallbacks(NoOpCallbacks)
     }
+}
+
+
+private object NoOpCallbacks : OcClient.Callbacks {
+    override fun onConnectionStateChanged(state: OcConnectionState) = Unit
+    override fun onHandshake(serverName: String, validatorKey: String) = Unit
+    override fun onAuthSuccess() = Unit
+    override fun onAuthError(reason: String) = Unit
+    override fun onReady(username: String) = Unit
+    override fun onChannels(channels: List<String>) = Unit
+    override fun onMessageNew(channel: String, msg: OcMessage) = Unit
+    override fun onRateLimited(millis: Long) = Unit
+    override fun onError(reason: String) = Unit
+    override fun onConnectionClosed() = Unit
 }

@@ -1,5 +1,7 @@
 package us.sdisk.originchats
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,6 +11,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
 
 data class OcMessage(
     val id: String,
@@ -16,6 +19,15 @@ data class OcMessage(
     val user: String,
     val content: String
 )
+
+/** Connection lifecycle states exposed to the UI. */
+sealed class OcConnectionState {
+    data object Disconnected : OcConnectionState()
+    data object Connecting : OcConnectionState()
+    data object Connected : OcConnectionState()
+    data object Authenticating : OcConnectionState()
+    data object Ready : OcConnectionState()
+}
 
 /**
  * Thin wrapper around the OriginChats websocket protocol.
@@ -25,9 +37,10 @@ data class OcMessage(
 class OcClient(
     private val serverUrl: String,     // e.g. wss://sdisk.us:5613  or  ws://192.168.1.50:5613
     private val roturBase: String = "https://rotur.dev",
-    private val listener: Callbacks
+    listener: Callbacks
 ) {
     interface Callbacks {
+        fun onConnectionStateChanged(state: OcConnectionState)
         fun onHandshake(serverName: String, validatorKey: String)
         fun onAuthSuccess()
         fun onAuthError(reason: String)
@@ -42,19 +55,56 @@ class OcClient(
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    @Volatile
+    private var listener: Callbacks = listener
 
     private var socket: WebSocket? = null
+    private var manualDisconnect = false
+    private var reconnectAttempt = 0
+    private var state: OcConnectionState = OcConnectionState.Disconnected
+        set(value) {
+            field = value
+            listener.onConnectionStateChanged(value)
+        }
+
     var validatorKey: String? = null
         private set
 
+    val connectionState: OcConnectionState
+        get() = synchronized(lock) { state }
+
+    fun setCallbacks(callbacks: Callbacks) {
+        listener = callbacks
+        callbacks.onConnectionStateChanged(connectionState)
+    }
+
     fun connect() {
-        val request = Request.Builder().url(serverUrl).build()
-        socket = http.newWebSocket(request, wsListener)
+        synchronized(lock) {
+            if (state != OcConnectionState.Disconnected || socket != null) {
+                return
+            }
+            manualDisconnect = false
+            validatorKey = null
+            reconnectHandler.removeCallbacksAndMessages(null)
+            state = OcConnectionState.Connecting
+            openSocketLocked()
+        }
     }
 
     fun disconnect() {
-        socket?.close(1000, "bye")
-        socket = null
+        val socketToClose = synchronized(lock) {
+            manualDisconnect = true
+            reconnectHandler.removeCallbacksAndMessages(null)
+            reconnectAttempt = 0
+            validatorKey = null
+            val currentSocket = socket
+            socket = null
+            state = OcConnectionState.Disconnected
+            currentSocket
+        }
+        socketToClose?.close(1000, "bye")
     }
 
     /** Step 3: exchange the token you got back from Rotur for a validator, then send auth. */
@@ -62,6 +112,13 @@ class OcClient(
         val key = validatorKey ?: run {
             listener.onError("no validator_key yet — handshake hasn't arrived")
             return
+        }
+        synchronized(lock) {
+            if (state != OcConnectionState.Connected) {
+                listener.onError("not ready to authenticate")
+                return
+            }
+            state = OcConnectionState.Authenticating
         }
         Thread {
             try {
@@ -79,10 +136,12 @@ class OcClient(
                     if (validator != null) {
                         send(JSONObject().put("cmd", "auth").put("validator", validator))
                     } else {
+                        synchronized(lock) { state = OcConnectionState.Connected }
                         listener.onAuthError("generate_validator returned no validator: $body")
                     }
                 }
             } catch (e: Exception) {
+                synchronized(lock) { state = OcConnectionState.Connected }
                 listener.onAuthError(e.message ?: "validator exchange failed")
             }
         }.start()
@@ -115,7 +174,33 @@ class OcClient(
         return s.send(obj.toString())
     }
 
+    private fun openSocketLocked() {
+        val request = Request.Builder().url(serverUrl).build()
+        socket = http.newWebSocket(request, wsListener)
+    }
+
+    private fun scheduleReconnect() {
+        val delayMillis = min(30_000L, 1_000L shl reconnectAttempt.coerceAtMost(5))
+        reconnectAttempt++
+        state = OcConnectionState.Connecting
+        reconnectHandler.postDelayed({
+            synchronized(lock) {
+                if (!manualDisconnect && state == OcConnectionState.Connecting && socket == null) {
+                    openSocketLocked()
+                }
+            }
+        }, delayMillis)
+    }
+
     private val wsListener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            synchronized(lock) {
+                if (webSocket == socket) {
+                    reconnectAttempt = 0
+                }
+            }
+        }
+
         override fun onMessage(webSocket: WebSocket, text: String) {
             try {
                 handle(JSONObject(text))
@@ -125,11 +210,33 @@ class OcClient(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            synchronized(lock) {
+                if (webSocket == socket) {
+                    socket = null
+                    validatorKey = null
+                    state = OcConnectionState.Disconnected
+                }
+            }
             listener.onConnectionClosed()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val shouldReconnect = synchronized(lock) {
+                if (webSocket != socket) {
+                    false
+                } else {
+                    socket = null
+                    validatorKey = null
+                    !manualDisconnect
+                }
+            }
             listener.onError(t.message ?: "socket failure")
+            if (shouldReconnect) {
+                synchronized(lock) { scheduleReconnect() }
+            } else {
+                synchronized(lock) { state = OcConnectionState.Disconnected }
+                listener.onConnectionClosed()
+            }
         }
     }
 
@@ -138,12 +245,17 @@ class OcClient(
             "handshake" -> {
                 val v = data.getJSONObject("val")
                 validatorKey = v.getString("validator_key")
+                synchronized(lock) { state = OcConnectionState.Connected }
                 listener.onHandshake(v.getJSONObject("server").optString("name", "?"), validatorKey!!)
             }
             "auth_success" -> listener.onAuthSuccess()
-            "auth_error" -> listener.onAuthError(data.optString("val", "unknown"))
+            "auth_error" -> {
+                synchronized(lock) { state = OcConnectionState.Connected }
+                listener.onAuthError(data.optString("val", "unknown"))
+            }
             "ready" -> {
                 val user = data.optJSONObject("user")
+                synchronized(lock) { state = OcConnectionState.Ready }
                 listener.onReady(user?.optString("username", "?") ?: "?")
             }
             "channels_get" -> {
