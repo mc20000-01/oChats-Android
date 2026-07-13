@@ -20,6 +20,7 @@ class MainViewModel : ViewModel() {
     var serverUrl by mutableStateOf("wss://sdisk.us:5613")
     var connectionState by mutableStateOf<OcConnectionState>(OcConnectionState.Disconnected)
     var validatorKey by mutableStateOf<String?>(null)
+    var pendingAuthToken by mutableStateOf<String?>(null)
     var loggedIn by mutableStateOf(false)
     var username by mutableStateOf<String?>(null)
     var channels by mutableStateOf<List<String>>(emptyList())
@@ -64,8 +65,21 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
     private fun handleIntent(intent: Intent?) {
         val token = AuthHelper.extractToken(intent?.data as Uri?)
         if (token != null) {
-            viewModel.statusText = "got token, exchanging for validator..."
-            viewModel.client?.authenticateWithToken(token)
+            viewModel.pendingAuthToken = token
+            exchangePendingAuthTokenIfReady()
+        }
+    }
+
+    private fun exchangePendingAuthTokenIfReady(): Boolean {
+        val token = viewModel.pendingAuthToken ?: return false
+        val client = viewModel.client
+        return if (client != null && viewModel.validatorKey != null) {
+            viewModel.statusText = "token received, exchanging validator..."
+            client.authenticateWithToken(token)
+            true
+        } else {
+            viewModel.statusText = "token received, waiting for connection..."
+            false
         }
     }
 
@@ -83,6 +97,9 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
         viewModel.validatorKey = null
         viewModel.channels = emptyList()
         viewModel.messages = emptyList()
+        if (viewModel.pendingAuthToken != null) {
+            viewModel.statusText = "token received, waiting for connection..."
+        }
         val c = OcClient(viewModel.serverUrl, listener = this)
         viewModel.client = c
         c.connect()
@@ -106,17 +123,31 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
 
     override fun onHandshake(serverName: String, validatorKey: String) {
         runOnUiThread {
-            viewModel.statusText = "connected to $serverName"
             viewModel.validatorKey = validatorKey
+            if (!exchangePendingAuthTokenIfReady()) {
+                viewModel.statusText = "connected to $serverName"
+            }
+        }
+    }
+
+    override fun onValidatorExchangeSuccess() {
+        runOnUiThread {
+            viewModel.pendingAuthToken = null
+            viewModel.statusText = "validator exchanged, authenticating..."
         }
     }
 
     override fun onAuthSuccess() {
-        runOnUiThread { viewModel.statusText = "auth ok, waiting for ready..." }
+        runOnUiThread {
+            viewModel.statusText = "auth ok, waiting for ready..."
+        }
     }
 
     override fun onAuthError(reason: String) {
-        runOnUiThread { viewModel.statusText = "auth error: $reason" }
+        runOnUiThread {
+            viewModel.pendingAuthToken = null
+            viewModel.statusText = "auth error: $reason"
+        }
     }
 
     override fun onReady(username: String) {
@@ -243,6 +274,7 @@ class MainActivity : ComponentActivity(), OcClient.Callbacks {
 private object NoOpCallbacks : OcClient.Callbacks {
     override fun onConnectionStateChanged(state: OcConnectionState) = Unit
     override fun onHandshake(serverName: String, validatorKey: String) = Unit
+    override fun onValidatorExchangeSuccess() = Unit
     override fun onAuthSuccess() = Unit
     override fun onAuthError(reason: String) = Unit
     override fun onReady(username: String) = Unit
