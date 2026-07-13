@@ -29,6 +29,35 @@ sealed class OcConnectionState {
     data object Ready : OcConnectionState()
 }
 
+/** WebSocket failure phase for clearer connection diagnostics. */
+enum class OcFailurePhase {
+    BEFORE_HANDSHAKE,
+    DURING_AUTH,
+    AFTER_READY
+}
+
+/** Structured client errors. rawDetails is intended for logs/debug UI only. */
+sealed class OcError(open val rawDetails: String? = null) {
+    data class ConnectionError(
+        val phase: OcFailurePhase,
+        override val rawDetails: String? = null
+    ) : OcError(rawDetails)
+
+    data class AuthError(override val rawDetails: String? = null) : OcError(rawDetails)
+
+    data class ProtocolError(
+        val frame: String? = null,
+        override val rawDetails: String? = null
+    ) : OcError(rawDetails)
+
+    data class RateLimitError(
+        val retryAfterMillis: Long,
+        override val rawDetails: String? = null
+    ) : OcError(rawDetails)
+
+    data class ServerError(override val rawDetails: String? = null) : OcError(rawDetails)
+}
+
 /**
  * Thin wrapper around the OriginChats websocket protocol.
  * JSON only (no msgpack) — see docs/building-a-client.md if you want to add it later,
@@ -44,12 +73,12 @@ class OcClient(
         fun onHandshake(serverName: String, validatorKey: String)
         fun onValidatorExchangeSuccess()
         fun onAuthSuccess()
-        fun onAuthError(reason: String)
+        fun onAuthError(error: OcError.AuthError)
         fun onReady(username: String)
         fun onChannels(channels: List<String>)
         fun onMessageNew(channel: String, msg: OcMessage)
-        fun onRateLimited(millis: Long)
-        fun onError(reason: String)
+        fun onRateLimited(error: OcError.RateLimitError)
+        fun onError(error: OcError)
         fun onConnectionClosed()
     }
 
@@ -111,12 +140,12 @@ class OcClient(
     /** Step 3: exchange the token you got back from Rotur for a validator, then send auth. */
     fun authenticateWithToken(token: String) {
         val key = validatorKey ?: run {
-            listener.onError("no validator_key yet — handshake hasn't arrived")
+            listener.onError(OcError.ConnectionError(OcFailurePhase.BEFORE_HANDSHAKE, "no validator_key yet — handshake hasn't arrived"))
             return
         }
         synchronized(lock) {
             if (state != OcConnectionState.Connected) {
-                listener.onError("not ready to authenticate")
+                listener.onError(OcError.AuthError("not ready to authenticate"))
                 return
             }
             state = OcConnectionState.Authenticating
@@ -139,12 +168,12 @@ class OcClient(
                         send(JSONObject().put("cmd", "auth").put("validator", validator))
                     } else {
                         synchronized(lock) { state = OcConnectionState.Connected }
-                        listener.onAuthError("generate_validator returned no validator: $body")
+                        listener.onAuthError(OcError.AuthError("generate_validator returned no validator: $body"))
                     }
                 }
             } catch (e: Exception) {
                 synchronized(lock) { state = OcConnectionState.Connected }
-                listener.onAuthError(e.message ?: "validator exchange failed")
+                listener.onAuthError(OcError.AuthError(e.message ?: "validator exchange failed"))
             }
         }.start()
     }
@@ -170,7 +199,7 @@ class OcClient(
 
     private fun send(obj: JSONObject): Boolean {
         val s = socket ?: run {
-            listener.onError("not connected")
+            listener.onError(OcError.ConnectionError(currentFailurePhase(), "not connected"))
             return false
         }
         return s.send(obj.toString())
@@ -194,6 +223,18 @@ class OcClient(
         }, delayMillis)
     }
 
+    private fun currentFailurePhase(): OcFailurePhase = synchronized(lock) { currentFailurePhaseLocked() }
+
+    private fun currentFailurePhaseLocked(): OcFailurePhase = when (state) {
+        OcConnectionState.Connecting -> OcFailurePhase.BEFORE_HANDSHAKE
+        OcConnectionState.Connected,
+        OcConnectionState.Authenticating -> OcFailurePhase.DURING_AUTH
+        OcConnectionState.Ready -> OcFailurePhase.AFTER_READY
+        OcConnectionState.Disconnected -> {
+            if (validatorKey == null) OcFailurePhase.BEFORE_HANDSHAKE else OcFailurePhase.AFTER_READY
+        }
+    }
+
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             synchronized(lock) {
@@ -208,6 +249,7 @@ class OcClient(
                 handle(JSONObject(text))
             } catch (e: Exception) {
                 Log.e("OcClient", "bad frame: $text", e)
+                listener.onError(OcError.ProtocolError(frame = text, rawDetails = e.message ?: "bad frame"))
             }
         }
 
@@ -223,16 +265,19 @@ class OcClient(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            val shouldReconnect = synchronized(lock) {
+            val (shouldReconnect, phase) = synchronized(lock) {
                 if (webSocket != socket) {
-                    false
+                    false to currentFailurePhaseLocked()
                 } else {
+                    val failurePhase = currentFailurePhaseLocked()
                     socket = null
                     validatorKey = null
-                    !manualDisconnect
+                    !manualDisconnect to failurePhase
                 }
             }
-            listener.onError(t.message ?: "socket failure")
+            val responseDetails = response?.let { "HTTP ${it.code}: ${it.message}" }
+            val rawDetails = listOfNotNull(t.message, responseDetails).joinToString("; ").ifBlank { "socket failure" }
+            listener.onError(OcError.ConnectionError(phase, rawDetails))
             if (shouldReconnect) {
                 synchronized(lock) { scheduleReconnect() }
             } else {
@@ -253,7 +298,7 @@ class OcClient(
             "auth_success" -> listener.onAuthSuccess()
             "auth_error" -> {
                 synchronized(lock) { state = OcConnectionState.Connected }
-                listener.onAuthError(data.optString("val", "unknown"))
+                listener.onAuthError(OcError.AuthError(data.optString("val", "unknown")))
             }
             "ready" -> {
                 val user = data.optJSONObject("user")
@@ -279,8 +324,13 @@ class OcClient(
                     )
                 }
             }
-            "rate_limit" -> listener.onRateLimited(data.optLong("length", 1000))
-            "error" -> listener.onError(data.optString("val", "unknown error"))
+            "rate_limit" -> listener.onRateLimited(
+                OcError.RateLimitError(
+                    retryAfterMillis = data.optLong("length", 1000),
+                    rawDetails = data.optString("val", null)
+                )
+            )
+            "error" -> listener.onError(OcError.ServerError(data.optString("val", "unknown error")))
         }
     }
 }
